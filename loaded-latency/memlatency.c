@@ -33,6 +33,13 @@
 
 #include <stdint.h>
 
+/*
+ * Mode-3 offset chain: lat_initialize() sets the starting offset here
+ * so latency_thread() can pick it up.  This is safe because all threads
+ * only read the value after initialization completes.
+ */
+static uint32_t lat_offset_start;
+
 /* lat_initialize can be called from main.c for shared memory */
 /*
  * LAT_CHAIN_PASSES — number of independent random passes through the
@@ -49,6 +56,14 @@
  *
  */
 #define LAT_CHAIN_PASSES 8
+
+/*
+ * LAT_CHAIN_PASSES_U32 — number of passes for mode 3 (offset-based).
+ * Uses 32-bit offsets instead of 64-bit pointers, doubling the number
+ * of passes per cacheline (16 × 4B = 64B).  The offset is a uint32_t
+ * array index, so max addressable buffer = 2^32 × 4 = 16 GiB.
+ */
+#define LAT_CHAIN_PASSES_U32 16
 
 typedef struct ptr_s {
     struct ptr_s * next;
@@ -195,17 +210,87 @@ static void ** make_multipass_chain(void * ptr,
     return (void **) first;
 }
 
+/*
+ * Mode 3: 32-bit offset multipass chain.
+ * Same concatenated-pass algorithm as mode 2, but stores uint32_t
+ * array indices instead of 64-bit pointers, giving 16 passes per
+ * 64-byte cacheline.
+ *
+ * Chase loop: offset = base[offset]  (see run_offset())
+ *
+ * Returns the buffer base via *out_base and the starting offset
+ * as the return value (cast to void **).
+ */
+static uint32_t make_offset_multipass_chain(void * ptr,
+    size_t cacheline_count, size_t cacheline_bytes, void ** out_base) {
+
+    size_t * index = malloc(cacheline_count * sizeof(size_t));
+    if (index == NULL) {
+        printf("make_offset_multipass_chain: malloc failed for count=%zu\n", cacheline_count);
+        exit(-1);
+    }
+
+    uint32_t * base = (uint32_t *) ptr;
+    size_t u32_per_line = cacheline_bytes / sizeof(uint32_t);
+    size_t passes = LAT_CHAIN_PASSES_U32;
+
+    /* Validate: need passes slots per cacheline */
+    if (passes > u32_per_line) {
+        printf("make_offset_multipass_chain: cacheline_bytes=%zu too small for %zu passes\n",
+               cacheline_bytes, passes);
+        exit(-1);
+    }
+
+    uint32_t first_offset = 0;
+    uint32_t prev_offset  = 0;
+    int      have_first   = 0;
+
+    for (size_t j = 0; j < passes; j++) {
+        make_random_order(index, cacheline_count);
+
+        for (size_t i = 0; i < cacheline_count; i++) {
+            /* slot j of cacheline index[i] */
+            uint32_t cur_offset = (uint32_t)(index[i] * u32_per_line + j);
+
+            if (!have_first) {
+                first_offset = cur_offset;
+                have_first = 1;
+            } else {
+                base[prev_offset] = cur_offset;
+            }
+            prev_offset = cur_offset;
+        }
+    }
+
+    /* close the loop */
+    base[prev_offset] = first_offset;
+
+    free(index);
+    *out_base = ptr;
+    return first_offset;
+}
+
 void ** lat_initialize(size_t cacheline_bytes,
     size_t cacheline_count, int randomize, int clear_cache, size_t cacheline_stride, int use_hugepages) {
 
+    /* largest union member size (in bytes) */
+    size_t u32_union = sizeof(uint32_t) * LAT_CHAIN_PASSES_U32;
+    size_t ptr_union = sizeof(ptr_t)    * LAT_CHAIN_PASSES;
+    size_t vp_union  = sizeof(void *);
+    size_t max_union = u32_union;
+    if (ptr_union > max_union) max_union = ptr_union;
+    if (vp_union  > max_union) max_union = vp_union;
+    (void) max_union; /* used only to document sizing; VLA below uses constant */
+
     typedef struct {
         union {
-            void * next;                        /* mode 1: single chain */
-            ptr_t ptrs[LAT_CHAIN_PASSES];   /* mode 2: per-pass chain slots */
+            void     * next;                        /* mode 1: single chain */
+            ptr_t      ptrs[LAT_CHAIN_PASSES];      /* mode 2: per-pass chain slots */
+            uint32_t   offsets[LAT_CHAIN_PASSES_U32]; /* mode 3: 32-bit offset slots */
         };
         char buf[cacheline_bytes
-                 - (sizeof(ptr_t) * LAT_CHAIN_PASSES > sizeof(void *)
-                    ? sizeof(ptr_t) * LAT_CHAIN_PASSES
+                 - (sizeof(uint32_t) * LAT_CHAIN_PASSES_U32 > sizeof(void *)
+                    ? sizeof(uint32_t) * LAT_CHAIN_PASSES_U32
                     : sizeof(void *))];
     } node_t;
 
@@ -224,7 +309,13 @@ void ** lat_initialize(size_t cacheline_bytes,
     node_t * p = do_alloc(cacheline_bytes * cacheline_count, use_hugepages, cacheline_bytes);
 
     void ** head;
-    if (randomize == 2) {
+    if (randomize == 3) {
+        void * base_ptr;
+        uint32_t start = make_offset_multipass_chain(p, cacheline_count, cacheline_bytes, &base_ptr);
+        /* Store base in head; pass start_offset via the global. */
+        lat_offset_start = start;
+        head = (void **) base_ptr;
+    } else if (randomize == 2) {
         head = make_multipass_chain(p, cacheline_count, cacheline_bytes);
     } else {
         head = make_pairswap_chain(p, cacheline_bytes, cacheline_count, cacheline_stride, randomize);
@@ -274,6 +365,31 @@ static void ** run(void ** p, size_t iterations) {
 }
 
 
+/*
+ * Mode-3 offset chase loop.  Same unrolling as run() but chases
+ * uint32_t offsets:  offset = base[offset]
+ */
+static uint32_t run_offset(uint32_t * base, uint32_t offset, size_t iterations) __attribute__((noinline));
+static uint32_t run_offset(uint32_t * base, uint32_t offset, size_t iterations) {
+
+    for (size_t i = 0; i < iterations; i++) {
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+        offset = base[offset];
+    }
+
+    return offset;
+}
+
+
 
 void latency_thread (struct lat_thread_info * lat_tinfo) {
     size_t cacheline_bytes                    = lat_tinfo->lat_cacheline_bytes;
@@ -305,15 +421,28 @@ void latency_thread (struct lat_thread_info * lat_tinfo) {
         mem = lat_initialize(cacheline_bytes, cacheline_count, randomize, lat_clear_cache, cacheline_stride, use_hugepages);
     }
 
+    /* Mode 3 uses a separate offset-based chase loop */
+    int use_offset_chase = (randomize == 3);
+    uint32_t * offset_base = (uint32_t *) mem;
+    uint32_t   offset_cur  = lat_offset_start;
+
     void ** p = mem;
 
     // warm-up read
 
     if (warmup) {
-        p = run(p, cacheline_count); // this will do 10 full-reads because there are 10 deploads per iteration in run()
+        if (use_offset_chase) {
+            offset_cur = run_offset(offset_base, offset_cur, cacheline_count);
+        } else {
+            p = run(p, cacheline_count);
+        }
         printf("CPU%d LATTHREAD%d: warmed up\n", cpu, thread_num);
     }
-    p = run(p, lat_offset / 10);    // advance p to start offset. / 10 because there are 10 deploads per iteration in run()
+    if (use_offset_chase) {
+        offset_cur = run_offset(offset_base, offset_cur, lat_offset / 10);
+    } else {
+        p = run(p, lat_offset / 10);    // advance p to start offset. / 10 because there are 10 deploads per iteration in run()
+    }
 
     printf("CPU%d LATTHREAD%d: cacheline_count = %zu, iterations = %zu, mem = %p, randomize = %d, use_hugepages = %d, hwcounter_start = 0x%zx, lat_offset = %zu, tid = %d\n",
            cpu, thread_num, cacheline_count, iterations, mem, randomize,
@@ -337,7 +466,11 @@ void latency_thread (struct lat_thread_info * lat_tinfo) {
         do {
             gettimeofday(&t0, NULL);
 
-            p = run(p, iterations);
+            if (use_offset_chase) {
+                offset_cur = run_offset(offset_base, offset_cur, iterations);
+            } else {
+                p = run(p, iterations);
+            }
 
             gettimeofday(&t1, NULL);
 
@@ -401,7 +534,8 @@ void latency_thread (struct lat_thread_info * lat_tinfo) {
         cpu, thread_num, tick_deficit_seconds);
     }
 
-    asm volatile ("" : : "r" (p));  // force p to be "used"
+    asm volatile ("" : : "r" (p));         // force p to be "used"
+    asm volatile ("" : : "r" (offset_cur)); // force offset_cur to be "used"
 
     lat_tinfo->actual_hwcounter_stop = stop_tick;
 
